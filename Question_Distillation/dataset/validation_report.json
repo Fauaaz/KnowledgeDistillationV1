@@ -6,7 +6,16 @@
   "questions_per_context": 3,
   "total_contexts_available": 1,
   "total_contexts_processed": 0,
+  "target_shortfall": {
+    "questions": 3000,
+    "duplicate_questions_rejected": 0,
+    "additional_contexts_needed": 999,
+    "unprocessed_contexts_eligible_for_retry": 1,
+    "explanation": "Only unique, structurally valid questions count as accepted. Rejected duplicates and failed generations are excluded."
+  },
   "total_api_requests": 0,
+  "peak_requests": 0,
+  "off_peak_requests": 0,
   "total_questions_generated": 0,
   "total_accepted_questions": 0,
   "total_rejected_questions": 0,
@@ -14,13 +23,73 @@
   "failure_count": 0,
   "failed_context_count": 0,
   "input_tokens": 0,
+  "input_cache_hit_tokens": 0,
+  "input_cache_miss_tokens": 0,
   "output_tokens": 0,
-  "pricing_usd_per_million_tokens": {
-    "input": null,
-    "output": null
+  "tokens_by_pricing_period": {
+    "peak": {
+      "input_cache_hit": 0,
+      "input_cache_miss": 0,
+      "output": 0
+    },
+    "off_peak": {
+      "input_cache_hit": 0,
+      "input_cache_miss": 0,
+      "output": 0
+    }
   },
-  "estimated_api_expenditure_usd": null,
-  "estimated_cost_note": "Provide both token prices to calculate an estimate.",
+  "estimated_api_expenditure_usd_by_period": {
+    "peak": 0.0,
+    "off_peak": 0.0
+  },
+  "pricing": {
+    "mode": "auto",
+    "config_file": "C:\\Users\\USER\\Desktop\\faq_chatbot\\Question_Distillation\\pricing.json",
+    "model": "deepseek-flash",
+    "model_matches_generation": true,
+    "currency": "USD",
+    "unit": "per_million_tokens",
+    "rates_per_million_tokens": {
+      "peak": {
+        "input_cache_hit": 0.006,
+        "input_cache_miss": 0.3,
+        "output": 1.2
+      },
+      "off_peak": {
+        "input_cache_hit": 0.003,
+        "input_cache_miss": 0.15,
+        "output": 0.6
+      }
+    },
+    "peak_utc_weekdays": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "peak_utc_windows": [
+      {
+        "start": "01:00",
+        "end": "04:00"
+      },
+      {
+        "start": "06:00",
+        "end": "10:00"
+      }
+    ],
+    "chinese_public_holidays": [],
+    "holiday_calendar_complete": false,
+    "holiday_calendar_note": "Add Chinese public holiday dates in YYYY-MM-DD format; those dates are off-peak.",
+    "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+    "verified_date": "2026-11-30"
+  },
+  "estimated_api_expenditure_usd": 0.0,
+  "estimated_cost_complete": false,
+  "unpriced_request_count": 0,
+  "pricing_model_mismatch_request_count": 0,
+  "cache_token_detail_fallback_requests": 0,
+  "estimated_cost_note": "Provisional: the configured Chinese public-holiday calendar is marked incomplete.",
   "difficulty_distribution": {},
   "subject_distribution": {},
   "additional_contexts_needed_estimate": 999,

@@ -1,0 +1,27 @@
+{
+  "model": "deepseek-flash",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "verified_date": "2026-11-30",
+  "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+  "peak_utc_weekdays": [0, 1, 2, 3, 4],
+  "peak_utc_windows": [
+    {"start": "01:00", "end": "04:00"},
+    {"start": "06:00", "end": "10:00"}
+  ],
+  "chinese_public_holidays": [],
+  "holiday_calendar_complete": false,
+  "holiday_calendar_note": "Add Chinese public holiday dates in YYYY-MM-DD format; those dates are off-peak.",
+  "rates": {
+    "peak": {
+      "input_cache_hit": 0.006,
+      "input_cache_miss": 0.3,
+      "output": 1.2
+    },
+    "off_peak": {
+      "input_cache_hit": 0.003,
+      "input_cache_miss": 0.15,
+      "output": 0.6
+    }
+  }
+}

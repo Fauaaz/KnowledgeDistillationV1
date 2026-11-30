@@ -11,6 +11,7 @@ import random
 import time
 import uuid
 from collections import Counter
+from datetime import date, datetime, time as datetime_time, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ DEFAULT_CONTEXTS = PROJECT_DIR / "dataset" / "contexts.jsonl"
 DEFAULT_TRAIN = PROJECT_DIR / "dataset" / "train.jsonl"
 DEFAULT_RAW = PROJECT_DIR / "dataset" / "raw"
 DEFAULT_REPORT = PROJECT_DIR / "dataset" / "validation_report.json"
+DEFAULT_PRICING = PROJECT_DIR / "pricing.json"
 API_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
 
@@ -58,7 +60,23 @@ METRIC_DEFAULTS = {
     "failure_count": 0,
     "failed_context_count": 0,
     "input_tokens": 0,
+    "input_cache_hit_tokens": 0,
+    "input_cache_miss_tokens": 0,
     "output_tokens": 0,
+    "peak_requests": 0,
+    "off_peak_requests": 0,
+    "peak_input_cache_hit_tokens": 0,
+    "peak_input_cache_miss_tokens": 0,
+    "peak_output_tokens": 0,
+    "off_peak_input_cache_hit_tokens": 0,
+    "off_peak_input_cache_miss_tokens": 0,
+    "off_peak_output_tokens": 0,
+    "estimated_api_expenditure_usd": 0.0,
+    "peak_cost_usd": 0.0,
+    "off_peak_cost_usd": 0.0,
+    "unpriced_request_count": 0,
+    "pricing_model_mismatch_request_count": 0,
+    "cache_token_detail_fallback_requests": 0,
 }
 
 
@@ -73,16 +91,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retry-count", type=int, default=3)
     parser.add_argument("--request-delay", type=float, default=1.0)
     parser.add_argument(
+        "--pricing-config",
+        type=Path,
+        default=DEFAULT_PRICING,
+        help="JSON file containing model rates and peak schedule.",
+    )
+    parser.add_argument(
+        "--pricing-period",
+        choices=("auto", "peak", "off-peak"),
+        default="auto",
+        help="Override automatic UTC period selection for this run.",
+    )
+    parser.add_argument(
         "--input-price-per-million",
         type=float,
         default=None,
-        help="Input-token price in USD per million tokens.",
+        help="Override both input-token rates (cache hit and miss) for both periods.",
     )
     parser.add_argument(
         "--output-price-per-million",
         type=float,
         default=None,
-        help="Output-token price in USD per million tokens.",
+        help="Override output-token rates for both periods.",
     )
     parser.add_argument("--contexts", type=Path, default=DEFAULT_CONTEXTS)
     parser.add_argument("--train", type=Path, default=DEFAULT_TRAIN)
@@ -165,13 +195,102 @@ def load_contexts(path: Path) -> list[dict[str, str]]:
     return contexts
 
 
+def load_pricing_config(path: Path, args: argparse.Namespace) -> dict[str, Any]:
+    """Load editable Flash pricing and validate its UTC peak schedule."""
+    with path.open("r", encoding="utf-8") as file:
+        pricing = json.load(file)
+    if not isinstance(pricing, dict) or not isinstance(pricing.get("rates"), dict):
+        raise ValueError(f"Invalid pricing configuration: {path}")
+
+    rates = pricing["rates"]
+    for period in ("peak", "off_peak"):
+        period_rates = rates.get(period)
+        if not isinstance(period_rates, dict):
+            raise ValueError(f"Pricing config must define '{period}' rates.")
+        for token_type in ("input_cache_hit", "input_cache_miss", "output"):
+            price = period_rates.get(token_type)
+            if (
+                not isinstance(price, (int, float))
+                or isinstance(price, bool)
+                or price < 0
+            ):
+                raise ValueError(
+                    f"Invalid {period} {token_type} price in {path}."
+                )
+
+    weekdays = pricing.get("peak_utc_weekdays")
+    if not isinstance(weekdays, list) or any(
+        not isinstance(day, int) or isinstance(day, bool) or not 0 <= day <= 6
+        for day in weekdays
+    ):
+        raise ValueError("'peak_utc_weekdays' must contain weekday numbers 0-6.")
+    windows = pricing.get("peak_utc_windows")
+    if not isinstance(windows, list):
+        raise ValueError("'peak_utc_windows' must be a list.")
+    for window in windows:
+        if not isinstance(window, dict):
+            raise ValueError("Each peak UTC window must have start and end times.")
+        try:
+            start = datetime_time.fromisoformat(window["start"])
+            end = datetime_time.fromisoformat(window["end"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid peak UTC window in {path}: {window}") from error
+        if start >= end:
+            raise ValueError(f"Peak UTC window must have start before end: {window}")
+
+    holidays = pricing.get("chinese_public_holidays", [])
+    if not isinstance(holidays, list):
+        raise ValueError("'chinese_public_holidays' must be a list of ISO dates.")
+    if not isinstance(pricing.get("holiday_calendar_complete", False), bool):
+        raise ValueError("'holiday_calendar_complete' must be true or false.")
+    for holiday in holidays:
+        if not isinstance(holiday, str):
+            raise ValueError("Chinese public holiday entries must be ISO date strings.")
+        try:
+            date.fromisoformat(holiday)
+        except ValueError as error:
+            raise ValueError(f"Invalid Chinese public holiday date: {holiday}") from error
+    pricing["chinese_public_holidays"] = holidays
+
+    if args.input_price_per_million is not None:
+        for period_rates in rates.values():
+            period_rates["input_cache_hit"] = args.input_price_per_million
+            period_rates["input_cache_miss"] = args.input_price_per_million
+    if args.output_price_per_million is not None:
+        for period_rates in rates.values():
+            period_rates["output"] = args.output_price_per_million
+    return pricing
+
+
+def pricing_period_for_request(
+    mode: str, pricing: dict[str, Any], request_time: datetime
+) -> str:
+    """Select the configured tariff using the request's UTC time."""
+    if mode != "auto":
+        return "off_peak" if mode == "off-peak" else mode
+    if request_time.tzinfo is None:
+        raise ValueError("Request timestamps used for pricing must be timezone-aware.")
+    request_time = request_time.astimezone(timezone.utc)
+    if request_time.date().isoformat() in pricing["chinese_public_holidays"]:
+        return "off_peak"
+    if request_time.weekday() not in pricing["peak_utc_weekdays"]:
+        return "off_peak"
+    current_time = request_time.time().replace(tzinfo=None)
+    for window in pricing["peak_utc_windows"]:
+        start = datetime_time.fromisoformat(window["start"])
+        end = datetime_time.fromisoformat(window["end"])
+        if start <= current_time < end:
+            return "peak"
+    return "off_peak"
+
+
 def context_fingerprint(context: dict[str, str]) -> str:
     """Return a stable fingerprint for resume tracking."""
     canonical = json.dumps(context, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def load_checkpoint(path: Path) -> tuple[set[str], dict[str, int]]:
+def load_checkpoint(path: Path) -> tuple[set[str], dict[str, int | float]]:
     """Load successfully processed context fingerprints and cumulative metrics."""
     if not path.exists():
         return set(), dict(METRIC_DEFAULTS)
@@ -188,11 +307,18 @@ def load_checkpoint(path: Path) -> tuple[set[str], dict[str, int]]:
     if not isinstance(metrics, dict):
         raise ValueError(f"Invalid metrics in checkpoint: {path}")
     result = dict(METRIC_DEFAULTS)
+    legacy_request_count = metrics.get("total_api_requests", 0)
     for name in result:
         value = metrics.get(name, 0)
-        if not isinstance(value, int) or value < 0:
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or value < 0
+        ):
             raise ValueError(f"Invalid checkpoint metric '{name}'.")
         result[name] = value
+    if "estimated_api_expenditure_usd" not in metrics and legacy_request_count:
+        result["unpriced_request_count"] = legacy_request_count
     return set(processed), result
 
 
@@ -252,7 +378,7 @@ def load_training_data(path: Path) -> tuple[int, set[str], set[str], Counter, Co
 
 
 def save_checkpoint(
-    path: Path, processed_contexts: set[str], metrics: dict[str, int]
+    path: Path, processed_contexts: set[str], metrics: dict[str, int | float]
 ) -> None:
     """Persist resume state atomically."""
     write_json_atomic(
@@ -273,23 +399,27 @@ def save_raw_attempt(raw_dir: Path, attempt: dict[str, Any]) -> Path:
 
 def build_report(
     args: argparse.Namespace,
+    pricing: dict[str, Any],
     input_context_count: int,
     processed_contexts: set[str],
-    metrics: dict[str, int],
+    metrics: dict[str, int | float],
     accepted: int,
     difficulties: Counter,
     subjects: Counter,
 ) -> dict[str, Any]:
     """Build the cumulative generation and manual-review report."""
-    input_price = args.input_price_per_million
-    output_price = args.output_price_per_million
     estimated_cost = None
-    if input_price is not None and output_price is not None:
-        estimated_cost = round(
-            metrics["input_tokens"] * input_price / 1_000_000
-            + metrics["output_tokens"] * output_price / 1_000_000,
-            8,
-        )
+    pricing_model_matches = args.model == pricing.get("model")
+    if metrics["unpriced_request_count"] == 0 and pricing_model_matches:
+        estimated_cost = round(metrics["estimated_api_expenditure_usd"], 12)
+    holiday_calendar_complete = (
+        args.pricing_period != "auto" or pricing["holiday_calendar_complete"]
+    )
+    estimate_complete = (
+        metrics["unpriced_request_count"] == 0
+        and holiday_calendar_complete
+        and pricing_model_matches
+    )
     remaining_input_contexts = max(
         0, input_context_count - len(processed_contexts)
     )
@@ -306,7 +436,19 @@ def build_report(
         "questions_per_context": args.questions_per_context,
         "total_contexts_available": input_context_count,
         "total_contexts_processed": len(processed_contexts),
+        "target_shortfall": {
+            "questions": max(0, args.target_questions - accepted),
+            "duplicate_questions_rejected": metrics["duplicate_count"],
+            "additional_contexts_needed": additional_contexts,
+            "unprocessed_contexts_eligible_for_retry": remaining_input_contexts,
+            "explanation": (
+                "Only unique, structurally valid questions count as accepted. "
+                "Rejected duplicates and failed generations are excluded."
+            ),
+        },
         "total_api_requests": metrics["total_api_requests"],
+        "peak_requests": metrics["peak_requests"],
+        "off_peak_requests": metrics["off_peak_requests"],
         "total_questions_generated": metrics["total_questions_generated"],
         "total_accepted_questions": accepted,
         "total_rejected_questions": metrics["total_rejected_questions"],
@@ -314,16 +456,66 @@ def build_report(
         "failure_count": metrics["failure_count"],
         "failed_context_count": metrics["failed_context_count"],
         "input_tokens": metrics["input_tokens"],
+        "input_cache_hit_tokens": metrics["input_cache_hit_tokens"],
+        "input_cache_miss_tokens": metrics["input_cache_miss_tokens"],
         "output_tokens": metrics["output_tokens"],
-        "pricing_usd_per_million_tokens": {
-            "input": input_price,
-            "output": output_price,
+        "tokens_by_pricing_period": {
+            period: {
+                "input_cache_hit": metrics[f"{period}_input_cache_hit_tokens"],
+                "input_cache_miss": metrics[f"{period}_input_cache_miss_tokens"],
+                "output": metrics[f"{period}_output_tokens"],
+            }
+            for period in ("peak", "off_peak")
+        },
+        "estimated_api_expenditure_usd_by_period": {
+            "peak": round(metrics["peak_cost_usd"], 12),
+            "off_peak": round(metrics["off_peak_cost_usd"], 12),
+        },
+        "pricing": {
+            "mode": args.pricing_period,
+            "config_file": str(args.pricing_config),
+            "model": pricing.get("model"),
+            "model_matches_generation": pricing_model_matches,
+            "currency": pricing.get("currency", "USD"),
+            "unit": pricing.get("unit", "per_million_tokens"),
+            "rates_per_million_tokens": pricing["rates"],
+            "peak_utc_weekdays": pricing["peak_utc_weekdays"],
+            "peak_utc_windows": pricing["peak_utc_windows"],
+            "chinese_public_holidays": pricing["chinese_public_holidays"],
+            "holiday_calendar_complete": pricing["holiday_calendar_complete"],
+            "holiday_calendar_note": pricing.get("holiday_calendar_note"),
+            "source_url": pricing.get("source_url"),
+            "verified_date": pricing.get("verified_date"),
         },
         "estimated_api_expenditure_usd": estimated_cost,
+        "estimated_cost_complete": estimate_complete,
+        "unpriced_request_count": metrics["unpriced_request_count"],
+        "pricing_model_mismatch_request_count": (
+            metrics["pricing_model_mismatch_request_count"]
+        ),
+        "cache_token_detail_fallback_requests": (
+            metrics["cache_token_detail_fallback_requests"]
+        ),
         "estimated_cost_note": (
-            "Provide both token prices to calculate an estimate."
-            if estimated_cost is None
-            else "Estimate uses the configured prices and reported token usage."
+            "Cost is incomplete because one or more requests lacked token or "
+            "cache-breakdown usage data or used rates for a different model."
+            if metrics["unpriced_request_count"] > 0
+            else (
+                "Cost is not estimated because the pricing model does not match "
+                "the generation model."
+                if not pricing_model_matches
+                else (
+                    "Provisional: the configured Chinese public-holiday calendar "
+                    "is marked incomplete."
+                    if not holiday_calendar_complete
+                    else (
+                        "Estimated using each request's UTC start time and reported "
+                        "cache-hit, cache-miss, and output tokens. Auto mode treats "
+                        "only dates in the configured Chinese public-holiday list "
+                        "as holidays."
+                    )
+                )
+            )
         ),
         "difficulty_distribution": dict(difficulties),
         "subject_distribution": dict(subjects),
@@ -341,7 +533,7 @@ def write_report(
     args: argparse.Namespace,
     input_context_count: int,
     processed_contexts: set[str],
-    metrics: dict[str, int],
+    metrics: dict[str, int | float],
     accepted: int,
     difficulties: Counter,
     subjects: Counter,
@@ -349,6 +541,7 @@ def write_report(
     """Refresh the report without touching the training dataset."""
     report = build_report(
         args,
+        args.pricing_data,
         input_context_count,
         processed_contexts,
         metrics,
@@ -421,11 +614,62 @@ def make_prompt(
     return prompt + "Return JSON only, following the required schema."
 
 
-def usage_count(response: Any, name: str) -> int:
-    """Safely extract a token count from an OpenAI-compatible response."""
+def nonnegative_int(value: Any) -> int | None:
+    """Return a valid token count, or None when usage data is missing."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def extract_token_usage(response: Any) -> tuple[int, int, int, int, bool]:
+    """Read totals and the DeepSeek prompt cache hit/miss breakdown."""
     usage = getattr(response, "usage", None)
-    value = getattr(usage, name, 0) if usage is not None else 0
-    return value if isinstance(value, int) and value >= 0 else 0
+    if usage is None:
+        return 0, 0, 0, 0, False
+
+    prompt_tokens = nonnegative_int(getattr(usage, "prompt_tokens", None))
+    output_tokens = nonnegative_int(getattr(usage, "completion_tokens", None))
+    if prompt_tokens is None or output_tokens is None:
+        return prompt_tokens or 0, 0, prompt_tokens or 0, output_tokens or 0, False
+
+    details = getattr(usage, "prompt_tokens_details", None)
+    cache_hit = nonnegative_int(
+        getattr(details, "prompt_cache_hit_tokens", None)
+        if details is not None
+        else getattr(usage, "prompt_cache_hit_tokens", None)
+    )
+    cache_miss = nonnegative_int(
+        getattr(details, "prompt_cache_miss_tokens", None)
+        if details is not None
+        else getattr(usage, "prompt_cache_miss_tokens", None)
+    )
+    if (
+        cache_hit is None
+        or cache_miss is None
+        or cache_hit + cache_miss != prompt_tokens
+    ):
+        return prompt_tokens, 0, prompt_tokens, output_tokens, False
+    return prompt_tokens, cache_hit, cache_miss, output_tokens, True
+
+
+def count_batch_duplicates(candidates: Any) -> int:
+    """Count repeated question texts inside a generated batch."""
+    if not isinstance(candidates, list):
+        return 0
+    seen: set[str] = set()
+    duplicates = 0
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        text = candidate.get("question")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        normalized = normalize_question(text)
+        if normalized in seen:
+            duplicates += 1
+        else:
+            seen.add(normalized)
+    return duplicates
 
 
 def process_context(
@@ -442,7 +686,7 @@ def process_context(
     checkpoint_path: Path,
     report_context_count: int,
     processed_contexts: set[str],
-    metrics: dict[str, int],
+    metrics: dict[str, int | float],
     accepted: int,
     difficulties: Counter,
     subjects: Counter,
@@ -450,15 +694,25 @@ def process_context(
     """Generate, archive, validate, and optionally accept one context batch."""
     prompt = make_prompt(context, number, recent_questions)
     succeeded = False
+    last_failure_reason = "no valid response returned"
 
     for attempt_number in range(args.retry_count + 1):
+        request_started_at = datetime.now(timezone.utc)
+        pricing_period = pricing_period_for_request(
+            args.pricing_period, args.pricing_data, request_started_at
+        )
+        period_key = "off_peak" if pricing_period == "off_peak" else "peak"
         metrics["total_api_requests"] += 1
+        metrics[f"{period_key}_requests"] += 1
         raw: dict[str, Any] = {
             "context": context,
             "context_hash": fingerprint,
             "attempt_number": attempt_number + 1,
             "requested_questions": number,
             "prompt": prompt,
+            "request_started_at_utc": request_started_at.isoformat(),
+            "pricing_period": pricing_period,
+            "rates_per_million_tokens": args.pricing_data["rates"][pricing_period],
             "status": "api_error",
         }
         try:
@@ -473,10 +727,36 @@ def process_context(
                 max_tokens=args.max_output_tokens,
                 extra_body={"thinking": {"type": "disabled"}},
             )
-            input_tokens = usage_count(response, "prompt_tokens")
-            output_tokens = usage_count(response, "completion_tokens")
+            (
+                input_tokens,
+                cache_hit_tokens,
+                cache_miss_tokens,
+                output_tokens,
+                usage_complete,
+            ) = extract_token_usage(response)
             metrics["input_tokens"] += input_tokens
+            metrics["input_cache_hit_tokens"] += cache_hit_tokens
+            metrics["input_cache_miss_tokens"] += cache_miss_tokens
             metrics["output_tokens"] += output_tokens
+            metrics[f"{period_key}_input_cache_hit_tokens"] += cache_hit_tokens
+            metrics[f"{period_key}_input_cache_miss_tokens"] += cache_miss_tokens
+            metrics[f"{period_key}_output_tokens"] += output_tokens
+            if usage_complete and args.model == args.pricing_data.get("model"):
+                rates = args.pricing_data["rates"][pricing_period]
+                request_cost = (
+                    cache_hit_tokens * rates["input_cache_hit"]
+                    + cache_miss_tokens * rates["input_cache_miss"]
+                    + output_tokens * rates["output"]
+                ) / 1_000_000
+                metrics["estimated_api_expenditure_usd"] += request_cost
+                metrics[f"{period_key}_cost_usd"] += request_cost
+            else:
+                request_cost = None
+                metrics["unpriced_request_count"] += 1
+                if not usage_complete:
+                    metrics["cache_token_detail_fallback_requests"] += 1
+                if args.model != args.pricing_data.get("model"):
+                    metrics["pricing_model_mismatch_request_count"] += 1
             message = response.choices[0].message
             content = message.content
             finish_reason = response.choices[0].finish_reason
@@ -486,24 +766,34 @@ def process_context(
                     "response_content": content,
                     "finish_reason": finish_reason,
                     "input_tokens": input_tokens,
+                    "input_cache_hit_tokens": cache_hit_tokens,
+                    "input_cache_miss_tokens": cache_miss_tokens,
                     "output_tokens": output_tokens,
+                    "usage_complete": usage_complete,
+                    "estimated_request_cost_usd": request_cost,
                     "request_id": getattr(response, "id", None),
                 }
             )
         except (AttributeError, IndexError, TypeError) as error:
             metrics["failure_count"] += 1
+            safe_error = str(error).replace(api_key, "[REDACTED]")
+            last_failure_reason = f"malformed API response: {safe_error}"
             raw.update(
                 {
                     "status": "malformed_api_response",
                     "error_type": type(error).__name__,
-                    "error": str(error).replace(api_key, "[REDACTED]"),
+                    "error": safe_error,
                 }
             )
             raw_path = save_raw_attempt(raw_dir, raw)
             logging.error(
-                "Malformed API response archived at %s: %s",
+                "Document %s, topic %s, context %s: malformed API response "
+                "archived at %s: %s",
+                context["document_id"],
+                context["topic"],
+                fingerprint[:12],
                 raw_path,
-                str(error).replace(api_key, "[REDACTED]"),
+                safe_error,
             )
             save_checkpoint(checkpoint_path, processed_contexts, metrics)
             write_report(
@@ -516,12 +806,23 @@ def process_context(
                 subjects,
             )
             if attempt_number < args.retry_count:
+                delay = min(60.0, 2**attempt_number) + random.random()
+                logging.info(
+                    "Retrying document %s/context %s in %.1f seconds after "
+                    "malformed API response.",
+                    context["document_id"],
+                    fingerprint[:12],
+                    delay,
+                )
+                time.sleep(delay)
                 if args.request_delay:
                     time.sleep(args.request_delay)
                 continue
             break
         except APIError as error:
             metrics["failure_count"] += 1
+            safe_error = str(error).replace(api_key, "[REDACTED]")
+            last_failure_reason = f"{type(error).__name__}: {safe_error}"
             status_code = getattr(error, "status_code", None)
             retryable = (
                 status_code is None or status_code == 429 or status_code >= 500
@@ -530,17 +831,20 @@ def process_context(
                 {
                     "status": "api_error",
                     "error_type": type(error).__name__,
-                    "error": str(error).replace(api_key, "[REDACTED]"),
+                    "error": safe_error,
                     "http_status": status_code,
                 }
             )
             raw_path = save_raw_attempt(raw_dir, raw)
             logging.error(
-                "API request failed for document %s (attempt %s/%s): %s",
+                "API request failed for document %s, topic %s, context %s "
+                "(attempt %s/%s): %s",
                 context["document_id"],
+                context["topic"],
+                fingerprint[:12],
                 attempt_number + 1,
                 args.retry_count + 1,
-                str(error).replace(api_key, "[REDACTED]"),
+                safe_error,
             )
             save_checkpoint(checkpoint_path, processed_contexts, metrics)
             write_report(
@@ -589,6 +893,9 @@ def process_context(
         candidate_count = len(candidates) if isinstance(candidates, list) else 0
         metrics["total_questions_generated"] += candidate_count
         if validation_errors:
+            last_failure_reason = "; ".join(validation_errors)
+            batch_duplicate_count = count_batch_duplicates(candidates)
+            metrics["duplicate_count"] += batch_duplicate_count
             metrics["total_rejected_questions"] += candidate_count
             metrics["failure_count"] += 1
             raw.update(
@@ -600,9 +907,16 @@ def process_context(
             )
             raw_path = save_raw_attempt(raw_dir, raw)
             logging.warning(
-                "Rejected response for document %s: %s",
+                "Rejected response for document %s, topic %s, context %s: %s",
                 context["document_id"],
-                "; ".join(validation_errors),
+                context["topic"],
+                fingerprint[:12],
+                "; ".join(validation_errors)
+                + (
+                    f" ({batch_duplicate_count} duplicate questions found)"
+                    if batch_duplicate_count
+                    else ""
+                ),
             )
             save_checkpoint(checkpoint_path, processed_contexts, metrics)
             write_report(
@@ -615,6 +929,17 @@ def process_context(
                 subjects,
             )
             if attempt_number < args.retry_count:
+                delay = min(60.0, 2**attempt_number) + random.random()
+                logging.info(
+                    "Retrying document %s/context %s in %.1f seconds after "
+                    "invalid JSON or structural validation failure.",
+                    context["document_id"],
+                    fingerprint[:12],
+                    delay,
+                )
+                time.sleep(delay)
+                if args.request_delay:
+                    time.sleep(args.request_delay)
                 continue
             logging.error("Archived rejected response: %s", raw_path)
             break
@@ -668,8 +993,11 @@ def process_context(
             subjects,
         )
         logging.info(
-            "Processed %s: accepted %d, duplicates %d.",
+            "Processed document %s, topic %s, context %s: accepted %d, "
+            "duplicate questions rejected %d.",
             context["document_id"],
+            context["topic"],
+            fingerprint[:12],
             len(unique_questions),
             len(duplicate_questions),
         )
@@ -677,6 +1005,14 @@ def process_context(
         return accepted, succeeded
 
     metrics["failed_context_count"] += 1
+    logging.error(
+        "Failed document %s, topic %s, context %s after %d attempts: %s",
+        context["document_id"],
+        context["topic"],
+        fingerprint[:12],
+        args.retry_count + 1,
+        last_failure_reason,
+    )
     save_checkpoint(checkpoint_path, processed_contexts, metrics)
     write_report(
         args,
@@ -694,6 +1030,22 @@ def main() -> None:
     """Run context processing, append accepted rows, and refresh reports."""
     args = parse_args()
     setup_logging(args.raw_dir)
+    args.pricing_data = load_pricing_config(args.pricing_config, args)
+    if args.model != args.pricing_data.get("model"):
+        logging.warning(
+            "Pricing config is for model %s, but generation uses %s; verify "
+            "pricing.json before relying on the cost estimate.",
+            args.pricing_data.get("model"),
+            args.model,
+        )
+    if args.pricing_period == "auto" and not args.pricing_data[
+        "holiday_calendar_complete"
+    ]:
+        logging.warning(
+            "pricing.json marks its Chinese public-holiday calendar incomplete. "
+            "Add holiday dates and set holiday_calendar_complete=true, or choose "
+            "--pricing-period explicitly for this run."
+        )
     load_dotenv(PROJECT_DIR / ".env")
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
@@ -713,10 +1065,12 @@ def main() -> None:
         subjects,
     ) = load_training_data(args.train)
     processed_contexts.update(from_training)
-    metrics["total_api_requests"] = max(
-        metrics["total_api_requests"],
-        sum(1 for _ in args.raw_dir.glob("attempt_*.json")),
-    )
+    raw_request_count = sum(1 for _ in args.raw_dir.glob("attempt_*.json"))
+    if raw_request_count > metrics["total_api_requests"]:
+        metrics["unpriced_request_count"] += (
+            raw_request_count - metrics["total_api_requests"]
+        )
+        metrics["total_api_requests"] = raw_request_count
     if accepted > args.target_questions:
         raise ValueError(
             f"Existing train file has {accepted} questions, above target "
