@@ -1,0 +1,29 @@
+{
+  "target_questions": 3000,
+  "model": "deepseek-flash",
+  "temperature": 0.7,
+  "max_output_tokens": 4000,
+  "questions_per_context": 3,
+  "total_contexts_available": 1,
+  "total_contexts_processed": 0,
+  "total_api_requests": 0,
+  "total_questions_generated": 0,
+  "total_accepted_questions": 0,
+  "total_rejected_questions": 0,
+  "duplicate_count": 0,
+  "failure_count": 0,
+  "failed_context_count": 0,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "pricing_usd_per_million_tokens": {
+    "input": null,
+    "output": null
+  },
+  "estimated_api_expenditure_usd": null,
+  "estimated_cost_note": "Provide both token prices to calculate an estimate.",
+  "difficulty_distribution": {},
+  "subject_distribution": {},
+  "additional_contexts_needed_estimate": 999,
+  "factual_grounding_verified": false,
+  "manual_review_note": "Structural validation cannot guarantee factual correctness or context grounding. Manually compare generated questions with their source contexts before fine-tuning."
+}

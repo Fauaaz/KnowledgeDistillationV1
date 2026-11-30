@@ -1,0 +1,4 @@
+.env
+dataset/raw/*
+!dataset/raw/.gitkeep
+__pycache__/
